@@ -49,7 +49,10 @@ terminal, frame or dialog. From Quick Pi you can switch to saving, or continue
 an unsent question in the Pi pane.
 
 **Optional macOS launcher.** See [macos/README.md](macos/README.md). It is never
-built, installed or started by the plugin.
+built, installed or started by the plugin. Its ⌥⌘P needs no permission. It can
+also open Quick Pi with a double tap of the right ⌘ key from any app; that switch
+is off until you turn it on in its `π` menu, and needs macOS Input Monitoring
+(sometimes a relaunch of the launcher after you allow it).
 
 ## Requirements
 

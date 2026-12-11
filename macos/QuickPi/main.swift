@@ -4,9 +4,9 @@
 // - Carbon RegisterEventHotKey: no Accessibility permission, no key injection.
 // - While BB itself is frontmost the hotkey is released, so BB's own rebindable
 //   "Pi: быстрый вопрос" command handles ⌥⌘P and can hand the chat to the Pi pane.
-// - Each opening gets a fresh WKWebView on a non-persistent data store; hiding
-//   the panel destroys it, so no page, back/forward cache or form state of a
-//   closed temporary chat survives. Nothing is written to disk by this app.
+// - The launcher preloads one unused WKWebView on a non-persistent data store.
+//   Closing destroys the used view before preparing a new one. A temporary
+//   chat's page, browser history, and form state are never reused.
 // - Only the configured BB origin loads in the panel; other links open in the
 //   default browser.
 // - Quick mode: a borderless, transparent window. The page draws the same card
@@ -25,6 +25,9 @@
 //   ⌥⌘P while loading cancels; if the person switched apps meanwhile, the
 //   opening is dropped instead of taking focus. If BB does not answer, a small
 //   native status card offers «Повторить» and «Закрыть».
+// - Optional, off by default: a double tap of the right ⌘ key toggles the
+//   window too (RightCommandListener). It is turned on only from the menu bar,
+//   needs Input Monitoring and opens the native window from any app.
 
 import Carbon.HIToolbox
 import Cocoa
@@ -169,7 +172,12 @@ final class QuickStatusView: NSVisualEffectView {
     @objc private func close() { onClose() }
 }
 
-final class QuickPiController: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+/// `defaults` key of the opt-in double right ⌘ switch; absent means off.
+let rightCommandDefaultsKey = "QuickPiRightCommandDoubleTap"
+/// System Settings → Privacy & Security → Input Monitoring.
+let inputMonitoringSettingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")!
+
+final class QuickPiController: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     private let quickURL = configuredQuickURL()
     private var panel: QuickPanel!
     private var webView: WKWebView?
@@ -190,6 +198,7 @@ final class QuickPiController: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// Identifies one opening; the page echoes it in its ready message.
     private var launchToken = ""
     private var readyTimer: Timer?
+    private var cardReady = false
     private var pageLoaded = false
     private var sawSize = false
     /// Latest height the page asked for; applied on reveal if a status card was in the way.
@@ -197,21 +206,39 @@ final class QuickPiController: NSObject, NSApplicationDelegate, NSWindowDelegate
     private let container = NSView()
     private var statusView: QuickStatusView?
 
+    private var rightCommand: RightCommandListener!
+    private var rightCommandItem: NSMenuItem!
+    private var rightCommandNoteItem: NSMenuItem!
+    private var rightCommandSetupItem: NSMenuItem!
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        migrateDoubleTapPreference()
         buildMenu()
         buildPanel()
+        rightCommand = RightCommandListener { [weak self] in self?.toggle() }
         buildStatusItem()
         installDragMonitor()
         installHotKeyHandler()
         updateHotKey(for: NSWorkspace.shared.frontmostApplication)
-        NSWorkspace.shared.notificationCenter.addObserver(
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(
             self, selector: #selector(appActivated(_:)),
             name: NSWorkspace.didActivateApplicationNotification, object: nil
         )
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification,
+                     NSWorkspace.sessionDidResignActiveNotification] {
+            center.addObserver(self, selector: #selector(resetRightCommandSequence(_:)), name: name, object: nil)
+        }
+        // Opted in earlier: start only if macOS already granted access. Never asks here.
+        if rightCommandEnabled { rightCommand.startIfPermitted() }
+        updateRightCommandMenu()
+        preload()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        destroyWebView()
         if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
+        rightCommand?.stop()
         unregisterHotKey()
         if let handler { RemoveEventHandler(handler) }
     }
@@ -257,6 +284,69 @@ final class QuickPiController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     @objc private func appActivated(_ notification: Notification) {
         updateHotKey(for: notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+        rightCommand?.resetSequence()
+        // Access granted in System Settings meanwhile: pick it up without a prompt.
+        refreshRightCommand()
+    }
+
+    // MARK: Double right ⌘ (opt-in)
+
+    private func migrateDoubleTapPreference() {
+        let defaults = UserDefaults.standard
+        let previousKey = "QuickPiRightOptionDoubleTap"
+        guard let previouslyEnabled = defaults.object(forKey: previousKey) else { return }
+        if defaults.object(forKey: rightCommandDefaultsKey) == nil {
+            defaults.set(previouslyEnabled, forKey: rightCommandDefaultsKey)
+        }
+        defaults.removeObject(forKey: previousKey)
+    }
+
+    private var rightCommandEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: rightCommandDefaultsKey) }
+        set { UserDefaults.standard.set(newValue, forKey: rightCommandDefaultsKey) }
+    }
+
+    @objc private func resetRightCommandSequence(_ notification: Notification) {
+        rightCommand?.resetSequence()
+    }
+
+    private func refreshRightCommand() {
+        if rightCommandEnabled { rightCommand.startIfPermitted() }
+        updateRightCommandMenu()
+    }
+
+    /// Menu switch. Turning it on is the only place that may ask macOS for access.
+    @objc private func toggleRightCommand() {
+        if rightCommandEnabled {
+            rightCommandEnabled = false
+            rightCommand.stop()
+        } else {
+            rightCommandEnabled = true
+            rightCommand.requestAndStart()
+        }
+        updateRightCommandMenu()
+    }
+
+    /// Shown while the switch is on but access is missing: ask again and open the
+    /// Input Monitoring list so the person can allow Quick Pi there.
+    @objc private func setUpRightCommand() {
+        guard rightCommandEnabled else { return }
+        if !rightCommand.requestAndStart() { NSWorkspace.shared.open(inputMonitoringSettingsURL) }
+        updateRightCommandMenu()
+    }
+
+    private func updateRightCommandMenu() {
+        guard let rightCommandItem else { return }
+        let enabled = rightCommandEnabled
+        let missing = enabled && rightCommand.status != .active
+        rightCommandItem.state = enabled ? .on : .off
+        rightCommandNoteItem.isHidden = !missing
+        rightCommandSetupItem.isHidden = !missing
+        statusItem.button?.toolTip = enabled && !missing ? "Quick Pi (⌥⌘P, двойной правый ⌘)" : "Quick Pi (⌥⌘P)"
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        refreshRightCommand()
     }
 
     // MARK: Panel
@@ -378,18 +468,31 @@ final class QuickPiController: NSObject, NSApplicationDelegate, NSWindowDelegate
             let size = panel.frame.size
             panel.setFrameOrigin(NSPoint(x: visible.midX - size.width / 2, y: visible.maxY - size.height - visible.height * 0.18))
         }
-        startLaunch()
+        phase = .loading
+        // ⌥⌘P now closes the launcher even when BB was the previous app.
+        refreshHotKey()
+        guard webView != nil else {
+            loadFreshPage()
+            return
+        }
+        panel.orderFrontRegardless()
+        if cardReady { reveal() }
     }
 
-    /// Load a fresh page. On screen (WebKit renders only visible windows) but
-    /// click-through and empty until the page reports its card is ready.
-    private func startLaunch() {
-        destroyWebView()
-        readyTimer?.invalidate()
+    /// Prepare an untouched question page while idle. A failed preload is
+    /// discarded silently. The next explicit opening can try again.
+    private func preload() {
+        guard phase == .idle, webView == nil else { return }
+        applyQuickChrome()
+        panel.setContentSize(NSSize(width: quickWidth, height: compactContentHeight))
+        loadFreshPage()
+    }
+
+    /// A loading window is mapped so WebKit runs frames. The panel remains
+    /// click-through and transparent until the user asks to see a ready card.
+    private func loadFreshPage() {
         launchToken = UUID().uuidString
-        phase = .loading
-        // Opened (also from the menu bar while BB is in front): ⌥⌘P now closes it.
-        refreshHotKey()
+        cardReady = false
         pageLoaded = false
         sawSize = false
         requestedHeight = nil
@@ -415,9 +518,24 @@ final class QuickPiController: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func launchTimedOut(token: String) {
-        guard token == launchToken, phase == .loading else { return }
+        guard token == launchToken, !cardReady, phase == .idle || phase == .loading else { return }
         // A Quick Pi page from before the ready message: it loaded and sized itself.
-        if pageLoaded && sawSize { reveal() } else { showStatus() }
+        if pageLoaded && sawSize {
+            finishLoadingCard()
+        } else if let webView {
+            loadFailed(webView)
+        }
+    }
+
+    private func finishLoadingCard() {
+        readyTimer?.invalidate()
+        readyTimer = nil
+        cardReady = true
+        if phase == .idle {
+            panel.orderOut(nil)
+        } else {
+            reveal()
+        }
     }
 
     /// The person may have moved to another app while BB was slow: then drop
@@ -429,7 +547,6 @@ final class QuickPiController: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func reveal() {
-        readyTimer?.invalidate()
         guard callerStillFront() else { return hide() }
         phase = .shown
         removeStatus()
@@ -450,7 +567,6 @@ final class QuickPiController: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func showStatus() {
-        readyTimer?.invalidate()
         destroyWebView()
         guard phase == .status || callerStillFront() else { return hide() }
         phase = .status
@@ -476,7 +592,8 @@ final class QuickPiController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private func retryLaunch() {
         statusView?.show(connecting: true)
-        startLaunch()
+        phase = .loading
+        loadFreshPage()
     }
 
     private func removeStatus() {
@@ -485,14 +602,18 @@ final class QuickPiController: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func destroyWebView() {
+        readyTimer?.invalidate()
+        readyTimer = nil
+        launchToken = ""
+        cardReady = false
         guard let view = webView else { return }
-        view.stopLoading()
-        view.configuration.userContentController.removeScriptMessageHandler(forName: "quickPi")
-        view.configuration.userContentController.removeAllUserScripts()
+        webView = nil
         view.navigationDelegate = nil
         view.uiDelegate = nil
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "quickPi")
+        view.configuration.userContentController.removeAllUserScripts()
+        view.stopLoading()
         view.removeFromSuperview()
-        webView = nil
     }
 
     /// Give keyboard focus to the current web view, so the page's own autofocus
@@ -512,24 +633,39 @@ final class QuickPiController: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        loadFailed(webView)
+        navigationFailed(webView, error: error)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         loadFailed(webView)
     }
 
+    private func navigationFailed(_ view: WKWebView, error: Error) {
+        let failure = error as NSError
+        if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
+        // WebKit's legacy FrameLoadInterruptedByPolicyChange means a link was
+        // deliberately canceled, for example when it opens in the browser.
+        if failure.domain == "WebKitErrorDomain" && failure.code == 102 { return }
+        loadFailed(view)
+    }
+
     private func loadFailed(_ view: WKWebView) {
-        guard view === webView, phase == .loading || phase == .shown else { return }
-        showStatus()
+        guard view === webView else { return }
+        switch phase {
+        case .idle:
+            panel.orderOut(nil)
+            destroyWebView()
+        case .loading, .shown:
+            showStatus()
+        case .status:
+            break
+        }
     }
 
     @objc func hide() {
-        readyTimer?.invalidate()
-        readyTimer = nil
+        guard phase != .idle else { return }
         let wasActive = NSApp.isActive
         phase = .idle
-        launchToken = ""
         panel.orderOut(nil)
         panel.alphaValue = 1
         panel.ignoresMouseEvents = false
@@ -542,6 +678,7 @@ final class QuickPiController: NSObject, NSApplicationDelegate, NSWindowDelegate
         previousApp = nil
         // Closed: hand ⌥⌘P back to BB if BB is in front.
         refreshHotKey()
+        preload()
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -561,14 +698,16 @@ final class QuickPiController: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard origin.protocol == quickURL.scheme, origin.host == quickURL.host,
               origin.port == (quickURL.port ?? 0) || (quickURL.port == nil && origin.port == 0)
         else { return }
-        guard phase != .idle, let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
+        guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
         switch type {
         case "ready":
-            guard phase == .loading, (body["launch"] as? String) == launchToken, !launchToken.isEmpty else { return }
-            reveal()
+            guard !cardReady, phase == .idle || phase == .loading,
+                  (body["launch"] as? String) == launchToken, !launchToken.isEmpty else { return }
+            finishLoadingCard()
         case "close":
             hide()
         case "page":
+            guard phase == .shown else { return }
             view.evaluateJavaScript("document.getElementById('\(launchGateID)')?.remove()")
             applyPageChrome()
         case "grip":
@@ -580,7 +719,7 @@ final class QuickPiController: NSObject, NSApplicationDelegate, NSWindowDelegate
             sawSize = true
             requestedHeight = CGFloat(height)
             // While the status card covers a retry, keep its size until the page is ready.
-            if statusView == nil { fitContent(height: CGFloat(height)) }
+            if phase != .idle, statusView == nil { fitContent(height: CGFloat(height)) }
         default:
             break
         }
@@ -610,19 +749,24 @@ final class QuickPiController: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        guard let url = action.request.url else { return decisionHandler(.cancel) }
+        guard webView === self.webView, let url = action.request.url else { return decisionHandler(.cancel) }
+        if phase == .idle, action.targetFrame?.isMainFrame == true, !(isBB(url) && url.path == quickPath) {
+            decisionHandler(.cancel)
+            return
+        }
         if isBB(url) || url.absoluteString == "about:blank" { return decisionHandler(.allow) }
-        if url.scheme == "http" || url.scheme == "https" { NSWorkspace.shared.open(url) }
+        if phase != .idle, url.scheme == "http" || url.scheme == "https" { NSWorkspace.shared.open(url) }
         decisionHandler(.cancel)
     }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = action.request.url, url.scheme == "http" || url.scheme == "https" { NSWorkspace.shared.open(url) }
+        if phase != .idle, webView === self.webView, let url = action.request.url,
+           url.scheme == "http" || url.scheme == "https" { NSWorkspace.shared.open(url) }
         return nil
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        loadFailed(webView)
+        navigationFailed(webView, error: error)
     }
 
     // MARK: Menus
@@ -661,7 +805,16 @@ final class QuickPiController: NSObject, NSApplicationDelegate, NSWindowDelegate
         open.keyEquivalentModifierMask = [.command, .option]
         open.target = self
         menu.addItem(.separator())
+        rightCommandItem = menu.addItem(withTitle: "Открывать двойным правым ⌘", action: #selector(toggleRightCommand), keyEquivalent: "")
+        rightCommandItem.target = self
+        rightCommandItem.toolTip = "Нужен доступ «Мониторинг ввода». ⌥⌘P работает и без него."
+        rightCommandNoteItem = menu.addItem(withTitle: "Нет доступа «Мониторинг ввода». ⌥⌘P работает", action: nil, keyEquivalent: "")
+        rightCommandNoteItem.isEnabled = false
+        rightCommandSetupItem = menu.addItem(withTitle: "Разрешить «Мониторинг ввода»…", action: #selector(setUpRightCommand), keyEquivalent: "")
+        rightCommandSetupItem.target = self
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Выйти из Quick Pi", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        menu.delegate = self
         statusItem.menu = menu
     }
 
